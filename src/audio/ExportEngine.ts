@@ -1,448 +1,271 @@
-import { ParametricEQ } from "./effects/ParametricEQ";
-import { Reverb } from "./effects/Reverb";
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
 
-export interface ExportableEngine {
-  getBpm(): number;
-  getCanvasClips(): any[];
-  getPatterns(): Record<string, any[]>;
-  getSampleBuffer(id: string): AudioBuffer | undefined;
-  getLoopSettings?(): { loopStart: number; loopEnd: number };
-  getActivePatternId(): string;
-  resolveChannelId?(referenceId: string): string | undefined;
-  getChannelSamplerSettings?(channelId: string): any;
-  getMixerInserts?(): any[];
-  getChannelMixerTarget?(channelId: string): number;
-  awaitStretchJob?(clipId: string): Promise<void>;
-  getWAMChannels?(): Array<{
-    channelId: string;
-    url: string;
-    state: any;
-    mixerTarget: number;
-  }>;
-  getWAMInstance?(channelId: string): any;
-}
+import type { AudioEngine } from "./AudioEngine";
+import { DAWEvent } from "../types";
+import { MixerManager } from "./MixerManager";
+import {
+  MASTER_GAIN,
+  ChannelNodes,
+  copyWamState,
+  createChannelNodes,
+  createMasterLimiter,
+  createWamInstance,
+  scheduleWamNote,
+} from "./audioGraph";
+import { getPatternLengthBeats, scheduleTimelineSegment } from "./timelineScheduling";
 
 export interface ExportSettings {
   format: "wav" | "mp3";
   range: "full" | "loop";
   normalize: boolean;
   renderTail: boolean;
-  duration?: number;
 }
 
+const SAMPLE_RATE = 44100;
+const TAIL_SECONDS = 2.0;
+// Silence rendered first and then trimmed, so mixer and effect parameters have settled by the first beat.
+const PRE_ROLL_SECONDS = 0.25;
+// DynamicsCompressorNode delays its signal by a fixed 6ms look-ahead. Trimmed so exports start on the beat.
+const LIMITER_LATENCY_SECONDS = 0.006;
+const LOOP_END_FADE_SECONDS = 0.01;
+const PATTERN_EXPORT_MIN_BEATS = 32;
+
 /**
- * Genuine Web Audio Offline Audio Exporter
- * Compiles the entire timeline (samples and synth notes) sample-accurately
- * inside an OfflineAudioContext, and encodes it into 16-bit PCM WAV.
+ * Offline exporter. Rebuilds the live signal path in an OfflineAudioContext using the same
+ * mixer, sampler and scheduling code as playback, so exports match what is heard.
  */
 export class ExportEngine {
-  /**
-   * Primary offline rendering pipeline. Schedules all arranger canvas clips
-   * and synth voices, then runs the fast hardware compile thread.
-   */
-  public static async renderAudio(engine: ExportableEngine, settings: ExportSettings): Promise<AudioBuffer> {
+  public static async renderAudio(engine: AudioEngine, settings: ExportSettings): Promise<AudioBuffer> {
+    // Stretching can change clip lengths, so it must finish before anything is measured.
+    await Promise.all(
+      engine.getCanvasClips().map((clip) => {
+        engine.samplerEngine.ensureClipStretched(clip);
+        return engine.awaitStretchJob(clip.id);
+      })
+    );
+
     const bpm = engine.getBpm();
-    const canvasClips = engine.getCanvasClips() || [];
-    const patterns = engine.getPatterns() || {};
+    const beatsToSeconds = (beats: number) => (beats / bpm) * 60;
+    const canvasClips = engine.getCanvasClips();
+    const events = engine.getPatterns()[engine.getActivePatternId()] ?? [];
+    const patternLength = getPatternLengthBeats(events);
 
-    let durationSeconds = 16; // default fallback
-    
-    // Retrieve loop settings if they exist using optional chaining
-    const loopSettings = engine.getLoopSettings?.() || { loopStart: 0, loopEnd: 4 };
-    const loopStart = settings.range === "loop" ? loopSettings.loopStart : 0;
-    const loopEnd = settings.range === "loop" ? loopSettings.loopEnd : Infinity;
-
+    let startBeat = 0;
+    let endBeat: number;
     if (settings.range === "loop") {
-      const loopLenBeats = (loopSettings.loopEnd || 4) - (loopSettings.loopStart || 0);
-      durationSeconds = loopLenBeats * (60 / bpm);
+      ({ loopStart: startBeat, loopEnd: endBeat } = engine.getLoopSettings());
+      if (endBeat <= startBeat) throw new Error("The loop range is empty.");
     } else if (canvasClips.length > 0) {
-      const maxBeat = Math.max(...canvasClips.map((c: any) => c.startBeat + c.duration));
-      durationSeconds = maxBeat * (60 / bpm);
+      endBeat = Math.max(...canvasClips.map((c) => c.startBeat + c.duration));
     } else {
-      // Fallback: active pattern looping
-      durationSeconds = 32 * (60 / bpm);
+      // No arrangement: repeat the active pattern a whole number of times
+      endBeat = Math.ceil(PATTERN_EXPORT_MIN_BEATS / patternLength) * patternLength;
     }
 
-    if (settings.renderTail) {
-      durationSeconds += 2.0; // Decay tail margin
-    }
+    const startSeconds = beatsToSeconds(startBeat);
+    const endSeconds = beatsToSeconds(endBeat);
+    const durationSeconds = endSeconds - startSeconds + (settings.renderTail ? TAIL_SECONDS : 0);
+    const trimFrames = Math.round((PRE_ROLL_SECONDS + LIMITER_LATENCY_SECONDS) * SAMPLE_RATE);
+    const outputFrames = Math.ceil(durationSeconds * SAMPLE_RATE);
 
-    const sampleRate = 44100;
-    const totalSamples = Math.ceil(sampleRate * durationSeconds);
-    const offlineCtx = new OfflineAudioContext(2, totalSamples, sampleRate);
+    const offlineCtx = new OfflineAudioContext(2, trimFrames + outputFrames, SAMPLE_RATE);
+    // The live classes are typed for AudioContext but only use features shared with OfflineAudioContext.
+    const context = offlineCtx as unknown as AudioContext;
+    const toContextTime = (seconds: number) => PRE_ROLL_SECONDS + seconds - startSeconds;
 
+    // Master section and mixer
+    const masterGain = context.createGain();
+    masterGain.gain.value = MASTER_GAIN;
+    masterGain.connect(createMasterLimiter(context)).connect(context.destination);
+    const mixer = new MixerManager(context, masterGain);
+    mixer.restoreMixerInserts(engine.getMixerInserts());
 
-
-    // Reconstruct full 16-channel Mixer inserts inside the OfflineAudioContext
-    const offlineInserts: {
-      index: number;
-      inputNode: GainNode;
-      gainNode: GainNode;
-      pannerNode: StereoPannerNode | null;
-    }[] = [];
-
-    const insertsData = engine.getMixerInserts ? engine.getMixerInserts() : [];
-
-    // 1. Create all insert nodes
-    for (let i = 0; i <= 15; i++) {
-      const data = insertsData.find((ins: any) => ins.index === i) || {
-        index: i,
-        volume: 80,
-        pan: 0,
-        fxSlots: Array(8).fill(""),
-        fxBypass: Array(8).fill(false),
-        eqSettings: {},
-        reverbSettings: {}
-      };
-
-      const inputNode = offlineCtx.createGain();
-      const gainNode = offlineCtx.createGain();
-      const pannerNode = offlineCtx.createStereoPanner ? offlineCtx.createStereoPanner() : null;
-
-      // Apply fader volume
-      const volVal = (data.volume / 80) * 0.8;
-      gainNode.gain.setValueAtTime(volVal, 0);
-
-      // Apply pan fader
-      if (pannerNode) {
-        pannerNode.pan.setValueAtTime(data.pan / 50, 0);
-      }
-
-      offlineInserts[i] = {
-        index: i,
-        inputNode,
-        gainNode,
-        pannerNode
-      };
-    }
-
-    // 2. Connect the nodes and build their active FX chains
-    const masterInsert = offlineInserts[0];
-
-    for (let i = 0; i <= 15; i++) {
-      const data = insertsData.find((ins: any) => ins.index === i) || {
-        index: i,
-        volume: 80,
-        pan: 0,
-        fxSlots: Array(8).fill(""),
-        fxBypass: Array(8).fill(false),
-        eqSettings: {},
-        reverbSettings: {}
-      };
-
-      const insertNodes = offlineInserts[i];
-      let lastNode: AudioNode = insertNodes.inputNode;
-
-      const fxSlots = data.fxSlots || Array(8).fill("");
-      const fxBypass = data.fxBypass || Array(8).fill(false);
-      const eqSettings = data.eqSettings || {};
-      const reverbSettings = data.reverbSettings || {};
-
-      for (let slotIdx = 0; slotIdx < 8; slotIdx++) {
-        const fxName = fxSlots[slotIdx];
-        const isBypassed = fxBypass[slotIdx];
-
-        if (fxName === "EQ" && !isBypassed && eqSettings[slotIdx]) {
-          const eq = new ParametricEQ(offlineCtx as unknown as AudioContext);
-          eq.deserialize(eqSettings[slotIdx]);
-          
-          lastNode.connect(eq.input);
-          eq.updateConnections();
-          lastNode = eq.output;
-        } else if (fxName === "Reverb" && !isBypassed && reverbSettings[slotIdx]) {
-          const reverb = new Reverb(offlineCtx as unknown as AudioContext);
-          reverb.deserialize(reverbSettings[slotIdx]);
-          
-          lastNode.connect(reverb.input);
-          reverb.updateConnections();
-          lastNode = reverb.output;
+    // Channel strips. Loop playback cuts voices at the loop end, so a loop export does the same
+    // (before the mixer, so effect tails still ring out).
+    const channelNodes = new Map<string, ChannelNodes>();
+    const getChannelNodes = (channelId: string): ChannelNodes => {
+      let nodes = channelNodes.get(channelId);
+      if (!nodes) {
+        const gate = context.createGain();
+        gate.connect(mixer.getOrCreateMixerInsert(engine.getChannelMixerTarget(channelId)).inputNode!);
+        if (settings.range === "loop") {
+          const loopEndTime = toContextTime(endSeconds);
+          gate.gain.setValueAtTime(1, loopEndTime);
+          gate.gain.linearRampToValueAtTime(0, loopEndTime + LOOP_END_FADE_SECONDS);
         }
-      }
-
-      // Chain the end of active FX to fader gain node
-      lastNode.connect(insertNodes.gainNode);
-
-      // Route insert outputs (inserts 1-15 sum to masterInsert; masterInsert sums to offline destination)
-      if (i === 0) {
-        if (insertNodes.pannerNode) {
-          insertNodes.gainNode.connect(insertNodes.pannerNode);
-          insertNodes.pannerNode.connect(offlineCtx.destination);
-        } else {
-          insertNodes.gainNode.connect(offlineCtx.destination);
-        }
-      } else {
-        if (insertNodes.pannerNode) {
-          insertNodes.gainNode.connect(insertNodes.pannerNode);
-          insertNodes.pannerNode.connect(masterInsert.inputNode);
-        } else {
-          insertNodes.gainNode.connect(masterInsert.inputNode);
-        }
-      }
-    }
-
-    const wamChannels = engine.getWAMChannels?.() 
-      ?? (engine as any).getWamChannels?.() 
-      ?? [];
-    const offlineWAMNodes = new Map<string, AudioWorkletNode>();
-
-    if (wamChannels.length > 0) {
-      try {
-        const { initializeWamHost } = await import(
-          '@webaudiomodules/sdk'
+        nodes = createChannelNodes(
+          context,
+          engine.getChannelVolume(channelId),
+          engine.getChannelPan(channelId),
+          gate
         );
-        const [offlineGroupId] = await initializeWamHost(
-          offlineCtx as unknown as AudioContext
-        );
-        for (const wamChan of wamChannels) {
-          try {
-            const { default: WAMClass } = await import(
-              /* @vite-ignore */ wamChan.url
-            );
-            const offlineInstance = await WAMClass.createInstance(
-              offlineGroupId,
-              offlineCtx as unknown as AudioContext
-            );
-            if (wamChan.state) {
-              await offlineInstance.setState(wamChan.state);
-            }
-            const target = Math.max(0, Math.min(15, 
-              wamChan.mixerTarget ?? 1
-            ));
-            offlineInstance.audioNode.connect(
-              offlineInserts[target].inputNode
-            );
-            offlineWAMNodes.set(wamChan.channelId, 
-              offlineInstance.audioNode
-            );
-            console.log(`[ExportEngine] WAM loaded for 
-              ${wamChan.channelId}`);
-          } catch (err) {
-            console.error(`[ExportEngine] WAM failed for 
-              ${wamChan.channelId}:`, err);
-          }
-        }
-      } catch (err) {
-        console.error('[ExportEngine] WAM host init failed:', err);
+        channelNodes.set(channelId, nodes);
       }
-    }
+      return nodes;
+    };
 
-    // Helper mapping beats to absolute offline seconds
-    const beatToTime = (beat: number) => {
-      if (settings.range === "loop") {
-        return (beat - loopStart) * (60 / bpm);
-      }
-      return beat * (60 / bpm);
+    const sampler = engine.samplerEngine.cloneForContext(context, masterGain, {
+      getChannelNodes,
+      getMixerInsertGainNode: (index) => mixer.getOrCreateMixerInsert(index).inputNode!,
+      getChannelVolume: (channelId) => engine.getChannelVolume(channelId),
+      getChannelPan: (channelId) => engine.getChannelPan(channelId),
+      getChannelMixerTarget: (channelId) => engine.getChannelMixerTarget(channelId),
+      beatsToSeconds,
+      getBPM: () => bpm,
+    });
+
+    const wamInstruments = await this.loadPlugins(engine, context, mixer, getChannelNodes);
+
+    const segment = {
+      bpm,
+      events,
+      canvasClips,
+      patterns: engine.getPatterns(),
+      laneStates: engine.getLaneStates(),
+      triggerSample: sampler.triggerSample.bind(sampler),
+      triggerCanvasSample: sampler.triggerCanvasSample.bind(sampler),
+      triggerNote: (event: DAWEvent, time: number) => {
+        const instance = event.channelId ? wamInstruments.get(event.channelId) : undefined;
+        if (instance && event.pitch !== undefined) {
+          scheduleWamNote(instance, time, beatsToSeconds(event.duration), event.pitch, event.velocity ?? 0.8);
+        }
+      },
     };
 
     if (canvasClips.length > 0) {
-      for (const clip of canvasClips) {
-        // Filter elements out of loop bounds
-        if (clip.startBeat + clip.duration <= loopStart || clip.startBeat >= loopEnd) {
-          continue;
-        }
-
-        const clipStartBeat = Math.max(loopStart, clip.startBeat);
-        const clipEndBeat = Math.min(loopEnd, clip.startBeat + clip.duration);
-        const activeClipDurationBeats = clipEndBeat - clipStartBeat;
-
-        const startTime = beatToTime(clipStartBeat);
-        const cropStart = clip.cropStart || 0;
-        const offsetBeats = cropStart + (clipStartBeat - clip.startBeat);
-
-        if (clip.type === "sample") {
-          let sampleId = clip.referenceId;
-          const clipChannelId = engine.resolveChannelId ? engine.resolveChannelId(clip.referenceId) : undefined;
-          const clipSettings = (clipChannelId && engine.getChannelSamplerSettings)
-            ? engine.getChannelSamplerSettings(clipChannelId)
-            : null;
-          const stretchMode = clipSettings?.stretchMode?.toUpperCase();
-
-          if (stretchMode === "STRETCH") {
-            const stretchedId = `${clip.id}_stretched`;
-            if (engine.getSampleBuffer(stretchedId)) {
-              sampleId = stretchedId;
-              console.log(`[ExportEngine] Using cached stretched buffer for clip ${clip.id}: ${stretchedId}`);
-            } else {
-              console.warn(`[ExportEngine] Stretched buffer not found for clip ${clip.id}, falling back to original: ${clip.referenceId}`);
-            }
-          }
-
-          const buffer = engine.getSampleBuffer(sampleId);
-          if (buffer) {
-            const source = offlineCtx.createBufferSource();
-            source.buffer = buffer;
-
-            // Mirror SamplerEngine.triggerCanvasSample: apply playbackRate for RESAMPLE mode
-            if (stretchMode === "RESAMPLE" && clipSettings) {
-              const stretchPitchSemitones = (clipSettings.stretchPitch || 0) / 100;
-              const canvasPitchRate = Math.pow(2, stretchPitchSemitones / 12);
-              const timeInBeats = clipSettings.stretchTime || 0;
-              const multiplier = clipSettings.stretchMul || 1.0;
-              let baseTempoRatio = 1.0;
-              if (timeInBeats > 0) {
-                const targetDurationSecs = (timeInBeats / bpm) * 60;
-                baseTempoRatio = buffer.duration / targetDurationSecs;
-              }
-              source.playbackRate.value = canvasPitchRate * (baseTempoRatio * multiplier);
-            }
-
-            const gainNode = offlineCtx.createGain();
-            gainNode.gain.value = 0.8;
-            source.connect(gainNode);
-            const targetMixerIndex = (clipChannelId && engine.getChannelMixerTarget)
-              ? engine.getChannelMixerTarget(clipChannelId)
-              : 1;
-            gainNode.connect(offlineInserts[targetMixerIndex].inputNode);
-
-            const offsetSecs = offsetBeats * (60 / bpm);
-            const durSecs = activeClipDurationBeats * (60 / bpm);
-
-            const delaySecs = offsetSecs < 0 ? -offsetSecs : 0;
-            const playOffsetSecs = offsetSecs < 0 ? 0 : offsetSecs;
-            const playStartTime = startTime + delaySecs;
-            const remainingDurSecs = durSecs - delaySecs;
-
-            if (remainingDurSecs > 0) {
-              source.start(playStartTime, playOffsetSecs, remainingDurSecs);
-            }
-          }
-        } else if (clip.type === "pattern") {
-          // Trigger Pattern Notes
-          const pEvents = patterns[clip.referenceId] || [];
-          for (const note of pEvents) {
-            const noteBeat = clip.startBeat + (note.time - cropStart);
-            if (noteBeat < clipStartBeat || noteBeat >= clipEndBeat) {
-              continue; // cropped out
-            }
-
-            const noteStartTime = beatToTime(noteBeat);
-            const noteDurBeats = Math.min(note.duration, clip.startBeat + clip.duration - noteBeat);
-
-            if (note.sampleId) {
-              const buffer = engine.getSampleBuffer(note.sampleId);
-              if (buffer) {
-                const source = offlineCtx.createBufferSource();
-                source.buffer = buffer;
-                const gainNode = offlineCtx.createGain();
-                gainNode.gain.value = note.velocity || 0.8;
-                source.connect(gainNode);
-                const channelId = note.channelId;
-                const targetMixerIndex = (channelId && engine.getChannelMixerTarget)
-                  ? engine.getChannelMixerTarget(channelId)
-                  : 1;
-                gainNode.connect(offlineInserts[targetMixerIndex].inputNode);
-                source.start(noteStartTime);
-              }
-            } else if (note.pitch !== undefined) {
-              const nChannelId = note.channelId;
-              if (nChannelId) {
-                const offlineNode = offlineWAMNodes.get(nChannelId);
-                if (offlineNode) {
-                  const velocity = Math.round((note.velocity ?? 0.8) * 127);
-                  const noteDurBeats = note.duration ?? 0.5;
-                  const durSecs = noteDurBeats * (60 / bpm);
-                  (offlineNode as AudioWorkletNode).port.postMessage({
-                    type: 'scheduleNote',
-                    data: {
-                      time: noteStartTime,
-                      noteType: 'noteOn',
-                      note: note.pitch,
-                      velocity,
-                    }
-                  });
-                  (offlineNode as AudioWorkletNode).port.postMessage({
-                    type: 'scheduleNote',
-                    data: {
-                      time: noteStartTime + durSecs,
-                      noteType: 'noteOff',
-                      note: note.pitch,
-                      velocity: 0,
-                    }
-                  });
-                }
-              }
-            }
-          }
-        }
-      }
+      scheduleTimelineSegment({
+        ...segment,
+        mode: "song",
+        startSeconds,
+        endSeconds,
+        playbackStartSeconds: startSeconds,
+        toContextTime,
+      });
     } else {
-      // Direct active pattern looper fallback
-      const activePatId = engine.getActivePatternId();
-      const pEvents = patterns[activePatId] || [];
-      const endLimit = settings.range === "loop" ? loopEnd : 32;
-
-      for (let offset = 0; offset < endLimit; offset += 4) {
-        for (const note of pEvents) {
-          const noteBeat = offset + note.time;
-          if (noteBeat < loopStart || noteBeat >= endLimit) {
-            continue;
-          }
-          const noteDurBeats = note.duration ?? 0.5;
-          const noteStartTime = beatToTime(noteBeat);
-
-          if (note.sampleId) {
-            const buffer = engine.getSampleBuffer(note.sampleId);
-            if (buffer) {
-              const source = offlineCtx.createBufferSource();
-              source.buffer = buffer;
-              const gainNode = offlineCtx.createGain();
-              gainNode.gain.value = note.velocity || 0.8;
-              source.connect(gainNode);
-              const channelId = note.channelId;
-              const targetMixerIndex = (channelId && engine.getChannelMixerTarget)
-                ? engine.getChannelMixerTarget(channelId)
-                : 1;
-              gainNode.connect(offlineInserts[targetMixerIndex].inputNode);
-              source.start(noteStartTime);
-            }
-          } else if (note.pitch !== undefined) {
-            const nChannelId = note.channelId;
-            if (nChannelId) {
-              const offlineNode = offlineWAMNodes.get(nChannelId);
-              if (offlineNode) {
-                const velocity = Math.round((note.velocity ?? 0.8) * 127);
-                const noteDurBeats = note.duration ?? 0.5;
-                const durSecs = noteDurBeats * (60 / bpm);
-                (offlineNode as AudioWorkletNode).port.postMessage({
-                  type: 'scheduleNote',
-                  data: {
-                    time: noteStartTime,
-                    noteType: 'noteOn',
-                    note: note.pitch,
-                    velocity,
-                  }
-                });
-                (offlineNode as AudioWorkletNode).port.postMessage({
-                  type: 'scheduleNote',
-                  data: {
-                    time: noteStartTime + durSecs,
-                    noteType: 'noteOff',
-                    note: note.pitch,
-                    velocity: 0,
-                  }
-                });
-              }
-            }
-          }
-        }
+      const firstRepeat = Math.floor(startBeat / patternLength);
+      for (let repeat = firstRepeat; repeat * patternLength < endBeat; repeat++) {
+        const repeatBeat = repeat * patternLength;
+        const from = beatsToSeconds(Math.max(0, startBeat - repeatBeat));
+        scheduleTimelineSegment({
+          ...segment,
+          mode: "pattern",
+          startSeconds: from,
+          endSeconds: beatsToSeconds(Math.min(patternLength, endBeat - repeatBeat)),
+          playbackStartSeconds: repeat === firstRepeat ? from : null,
+          toContextTime: (seconds) => toContextTime(beatsToSeconds(repeatBeat) + seconds),
+        });
       }
     }
 
-    if (engine.awaitStretchJob) {
-      const stretchWaits: Promise<void>[] = [];
-      for (const clip of canvasClips) {
-        if (clip.type !== "sample") continue;
-        const ch = engine.resolveChannelId?.(clip.referenceId);
-        const cs = ch ? engine.getChannelSamplerSettings?.(ch) : null;
-        if (cs?.stretchMode?.toUpperCase() === "STRETCH") {
-          stretchWaits.push(engine.awaitStretchJob(clip.id));
-        }
-      }
-      if (stretchWaits.length > 0) await Promise.all(stretchWaits);
-    }
+    const hasPlugins = engine.getWAMChannels().length > 0 || engine.getWAMEffects().length > 0;
+    const rendered = hasPlugins
+      ? await this.renderWithPlugins(offlineCtx)
+      : await offlineCtx.startRendering();
 
-    const renderedBuffer = await offlineCtx.startRendering();
-    return renderedBuffer;
+    const output = new AudioBuffer({ numberOfChannels: 2, length: outputFrames, sampleRate: SAMPLE_RATE });
+    for (let c = 0; c < 2; c++) {
+      output.copyToChannel(rendered.getChannelData(c).subarray(trimFrames), c);
+    }
+    if (settings.normalize) this.normalize(output);
+    return output;
+  }
+
+  /**
+   * Recreates the live plugins in the offline context with their current settings.
+   * Throws if one cannot be loaded: a file that is silently missing a plugin is worse than an error.
+   */
+  private static async loadPlugins(
+    engine: AudioEngine,
+    context: AudioContext,
+    mixer: MixerManager,
+    getChannelNodes: (channelId: string) => ChannelNodes
+  ): Promise<Map<string, any>> {
+    const instruments = new Map<string, any>();
+    const liveInstruments = engine.getWAMChannels();
+    const liveEffects = engine.getWAMEffects();
+    if (liveInstruments.length === 0 && liveEffects.length === 0) return instruments;
+
+    const { initializeWamHost } = await import("@webaudiomodules/sdk");
+    const [groupId] = await initializeWamHost(context);
+
+    const load = async (url: string, liveInstance: any) => {
+      try {
+        const plugin = await createWamInstance(url, groupId, context);
+        await copyWamState(liveInstance, plugin.instance);
+        return plugin;
+      } catch (err) {
+        console.error(`[ExportEngine] Plugin failed to load: ${url}`, err);
+        throw new Error(`Could not load the plugin at ${url} for export.`);
+      }
+    };
+
+    for (const { channelId, url } of liveInstruments) {
+      const { instance, output } = await load(url, engine.getWAMInstance(channelId));
+      output.connect(getChannelNodes(channelId).gain);
+      instruments.set(channelId, instance);
+    }
+    for (const { insertIndex, slotIndex, name, url, instance } of liveEffects) {
+      const { input, output } = await load(url, instance);
+      mixer.setWAMFxInstance(insertIndex, slotIndex, { input, output, disconnect: () => output.disconnect() }, name, url);
+    }
+    return instruments;
+  }
+
+  /**
+   * Notes and settings reach plugins as messages to the audio thread. An offline render runs faster than
+   * real time and does not wait for them, so notes would be lost or stuck. Rendering is paused at time
+   * zero until the audio thread has worked through everything sent so far.
+   */
+  private static async renderWithPlugins(offlineCtx: OfflineAudioContext): Promise<AudioBuffer> {
+    const moduleUrl = URL.createObjectURL(new Blob([
+      `registerProcessor("export-barrier", class extends AudioWorkletProcessor {
+        constructor() { super(); this.port.onmessage = () => this.port.postMessage(0); }
+        process() { return false; }
+      });`,
+    ], { type: "text/javascript" }));
+    try {
+      await offlineCtx.audioWorklet.addModule(moduleUrl);
+    } finally {
+      URL.revokeObjectURL(moduleUrl);
+    }
+    const barrier = new AudioWorkletNode(offlineCtx, "export-barrier");
+    const messagesDelivered = () =>
+      new Promise<void>((resolve) => {
+        const timeout = setTimeout(resolve, 2000); // never hang the export
+        barrier.port.onmessage = () => {
+          clearTimeout(timeout);
+          resolve();
+        };
+        barrier.port.postMessage(0);
+      });
+
+    // Not every browser can pause an offline render; waiting before it starts is the next best thing.
+    if (typeof offlineCtx.suspend !== "function") {
+      await messagesDelivered();
+      return offlineCtx.startRendering();
+    }
+    const paused = offlineCtx.suspend(0);
+    const rendering = offlineCtx.startRendering();
+    await paused;
+    await messagesDelivered();
+    await offlineCtx.resume();
+    return rendering;
+  }
+
+  /** Scales the buffer so its loudest sample sits at 0dBFS. Silence is left alone. */
+  private static normalize(buffer: AudioBuffer): void {
+    const channels = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
+    let peak = 0;
+    for (const data of channels) {
+      for (let i = 0; i < data.length; i++) peak = Math.max(peak, Math.abs(data[i]));
+    }
+    if (peak < 1e-5) return;
+    for (const data of channels) {
+      for (let i = 0; i < data.length; i++) data[i] /= peak;
+    }
   }
 
   /**

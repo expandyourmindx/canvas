@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+import { MASTER_GAIN } from "./audioGraph";
+
 export type TransportState = "playing" | "paused" | "stopped";
 
 export interface SchedulerDelegate {
@@ -171,7 +173,7 @@ export class TransportScheduler {
     const now = this.audioContext.currentTime;
     this.masterGainNode.gain.cancelScheduledValues(now);
     this.masterGainNode.gain.setValueAtTime(0, now);
-    this.masterGainNode.gain.linearRampToValueAtTime(0.8, this.audioContextStartTime + 0.010);
+    this.masterGainNode.gain.linearRampToValueAtTime(MASTER_GAIN, this.audioContextStartTime + 0.010);
   }
 
   /**
@@ -190,7 +192,7 @@ export class TransportScheduler {
       // Apply exact 10ms fade-out curve to master gain to suppress click
       const now = this.audioContext.currentTime;
       this.masterGainNode.gain.cancelScheduledValues(now);
-      this.masterGainNode.gain.setValueAtTime(0.8, now);
+      this.masterGainNode.gain.setValueAtTime(MASTER_GAIN, now);
       this.masterGainNode.gain.linearRampToValueAtTime(0, now + 0.010);
 
       // Freeze background heartbeat lookahead checks after 12ms
@@ -207,7 +209,7 @@ export class TransportScheduler {
         const nowRamp = this.audioContext.currentTime;
         this.masterGainNode.gain.cancelScheduledValues(nowRamp);
         this.masterGainNode.gain.setValueAtTime(0, nowRamp);
-        this.masterGainNode.gain.linearRampToValueAtTime(0.8, nowRamp + 0.010);
+        this.masterGainNode.gain.linearRampToValueAtTime(MASTER_GAIN, nowRamp + 0.010);
 
         resolve();
       }, 12);
@@ -235,7 +237,7 @@ export class TransportScheduler {
     // Apply exact 10ms fade-out curve to master gain to suppress click
     const now = this.audioContext.currentTime;
     this.masterGainNode.gain.cancelScheduledValues(now);
-    this.masterGainNode.gain.setValueAtTime(0.8, now);
+    this.masterGainNode.gain.setValueAtTime(MASTER_GAIN, now);
     this.masterGainNode.gain.linearRampToValueAtTime(0, now + 0.010);
 
     // Cancel state completely after 12ms fade-out
@@ -255,7 +257,7 @@ export class TransportScheduler {
       const nowRamp = this.audioContext.currentTime;
       this.masterGainNode.gain.cancelScheduledValues(nowRamp);
       this.masterGainNode.gain.setValueAtTime(0, nowRamp);
-      this.masterGainNode.gain.linearRampToValueAtTime(0.8, nowRamp + 0.010);
+      this.masterGainNode.gain.linearRampToValueAtTime(MASTER_GAIN, nowRamp + 0.010);
     }, 12);
   }
 
