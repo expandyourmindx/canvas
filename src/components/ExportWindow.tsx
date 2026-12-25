@@ -305,6 +305,7 @@ export function ExportWindow({ onClose }: ExportWindowProps) {
   const [renderStatus, setRenderStatus] = useState<"idle" | "rendering" | "success" | "error">("idle");
   const [progress,     setProgress]     = useState<number>(0);
   const [stats,        setStats]        = useState<{ duration: number; timeSecs: number } | null>(null);
+  const [renderError, setRenderError]   = useState<string>("");
 
   // 3. Filename input focus state (replaces focus glow with bevelLight border)
   const [filenameFocused, setFilenameFocused] = useState(false);
@@ -364,6 +365,7 @@ export function ExportWindow({ onClose }: ExportWindowProps) {
       }, intervalTime);
     } catch (err) {
       console.error("[ExportWindow] Render process crashed:", err);
+      setRenderError(err instanceof Error ? err.message : String(err));
       setRenderStatus("error");
     }
   };
@@ -960,7 +962,7 @@ export function ExportWindow({ onClose }: ExportWindowProps) {
                   color: DARK.stateRed,
                 }}
               >
-                Review developer logs or check offline audio context limits.
+                {renderError || "Review developer logs or check offline audio context limits."}
               </p>
             </div>
           )}

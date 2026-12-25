@@ -9,6 +9,8 @@ import { SampleRegistry } from "./SampleRegistry";
 import { MixerManager } from "./MixerManager";
 import { TransportState, TransportScheduler } from "./TransportScheduler";
 import { generateDrumSampleWav } from "./sampleGenerator";
+import { createChannelNodes, createMasterLimiter, createWamInstance, scheduleWamNote } from "./audioGraph";
+import { getPatternLengthBeats, scheduleTimelineSegment } from "./timelineScheduling";
 
 export type { DAWEvent, MixerInsert, EQBandSettings } from "../types";
 export type { TransportState } from "./TransportScheduler";
@@ -106,13 +108,7 @@ export class AudioEngine {
     this.masterGainNode = this.audioContext.createGain();
     this.masterGainNode.gain.setValueAtTime(1.0, this.audioContext.currentTime); // default comfortable volume
     
-    const masterLimiter = this.audioContext.createDynamicsCompressor();
-    masterLimiter.threshold.value = -1.0;  // kicks in just below 0dBFS
-    masterLimiter.knee.value = 0.0;        // hard knee
-    masterLimiter.ratio.value = 20.0;      // brick wall
-    masterLimiter.attack.value = 0.001;    // 1ms attack
-    masterLimiter.release.value = 0.1;     // 100ms release
-
+    const masterLimiter = createMasterLimiter(this.audioContext);
     this.masterGainNode.connect(masterLimiter);
     masterLimiter.connect(this.audioContext.destination);
 
@@ -124,8 +120,8 @@ export class AudioEngine {
       {
         getChannelNodes: (channelId) => this.getOrCreateChannelNodes(channelId),
         getMixerInsertGainNode: (index) => this.getOrCreateMixerInsert(index).inputNode || this.getOrCreateMixerInsert(index).gainNode,
-        getChannelVolume: (channelId) => this.channelVols[channelId] ?? 80,
-        getChannelPan: (channelId) => this.channelPans[channelId] ?? 0,
+        getChannelVolume: (channelId) => this.getChannelVolume(channelId),
+        getChannelPan: (channelId) => this.getChannelPan(channelId),
         getChannelMixerTarget: (channelId) => this.channelMixerTargets[channelId] ?? 1,
         beatsToSeconds: (beats) => this.beatsToSeconds(beats),
         getBPM: () => this.getBpm(),
@@ -160,18 +156,7 @@ export class AudioEngine {
       {
         scheduleTimelineSegment: (start, end, scheduledIds) => this.scheduleTimelineSegment(start, end, scheduledIds),
         triggerMetronomeClick: (beat, time) => this.triggerMetronomeClick(beat, time),
-        getPatternLength: () => {
-          const events = this.getEvents();
-          if (events.length === 0) return 4;
-          let maxBeat = 4;
-          for (const e of events) {
-            const endBeat = e.time + e.duration;
-            if (endBeat > maxBeat) {
-              maxBeat = endBeat;
-            }
-          }
-          return Math.max(4, Math.ceil(maxBeat / 4) * 4);
-        },
+        getPatternLength: () => getPatternLengthBeats(this.getEvents()),
         onLoopWrap: (loopEndHardwareTime: number) => {
           this.wamInstances.forEach(instance => {
             try {
@@ -364,10 +349,6 @@ export class AudioEngine {
     return this.scheduler.subscribeToTimelineTick(callback);
   }
 
-  private isAnyLaneSoloed(): boolean {
-    return Object.values(this.laneStates).some((state) => state.isSoloed === true);
-  }
-
   /**
    * Searches and processes all sequence notes inside the requested timeline frame.
    * Maps relative sequence times to absolute Web Audio hardware clock seconds.
@@ -377,162 +358,25 @@ export class AudioEngine {
     endSeconds: number,
     scheduledIds?: Set<string>
   ): void {
-    const startBeats = this.secondsToBeats(startSeconds);
-    const endBeats = this.secondsToBeats(endSeconds);
-    const playbackMode = this.getPlaybackMode();
+    const { audioContextStartTime, pausedTimelinePosition, isGenuinePlaybackStart } = this.scheduler;
+    const isPlaybackStart = isGenuinePlaybackStart && Math.abs(startSeconds - pausedTimelinePosition) < 0.075;
 
-    if (playbackMode === "pattern") {
-      // Process custom defined notes/events (backward compatibility)
-      for (const event of this.getEvents()) {
-        const eventSecs = this.beatsToSeconds(event.time);
-        const eventDurationSecs = this.beatsToSeconds(event.duration);
-        const eventEndSecs = eventSecs + eventDurationSecs;
-
-        // Case 1: Event starts within the current scheduling interval
-        const eventStartsInWindow = event.time >= startBeats && event.time < endBeats;
-
-        // Case 2: Event started before the current scheduling interval, but ends after startSeconds,
-        // AND this is the very first tick of starting/resuming playback (to play ongoing mid-loaded samples/notes)
-        const isStartInstantOfPlayback = this.scheduler.isGenuinePlaybackStart && Math.abs(startSeconds - this.scheduler.pausedTimelinePosition) < 0.075;
-        const playheadIsInsideEvent = eventSecs < startSeconds && eventEndSecs > startSeconds;
-        const eventIntersectionInPlaybackStart = isStartInstantOfPlayback && playheadIsInsideEvent;
-
-        if (eventStartsInWindow || eventIntersectionInPlaybackStart) {
-          const eventKey = `${event.channelId ?? 'default'}-${event.time}-${event.pitch ?? event.id}`;
-          if (scheduledIds) {
-            if (scheduledIds.has(eventKey)) continue;
-            scheduledIds.add(eventKey);
-          }
-
-          if (event.sampleId) {
-            // Trigger the sampler engine play function
-            let targetHardwareTime = 0;
-            let calculatedOffset = 0;
-
-            if (eventStartsInWindow) {
-              targetHardwareTime = this.scheduler.audioContextStartTime + (eventSecs - this.scheduler.pausedTimelinePosition);
-              calculatedOffset = 0;
-            } else {
-              // Playhead started inside event boundaries (resume midpoint offset playback)
-              targetHardwareTime = this.scheduler.audioContextStartTime;
-              calculatedOffset = this.scheduler.pausedTimelinePosition - eventSecs;
-            }
-
-            this.triggerSample(event, targetHardwareTime, calculatedOffset);
-          } else if (event.pitch !== undefined) {
-            // Trigger the synthesizer play function
-            if (eventStartsInWindow) {
-              const targetHardwareTime = this.scheduler.audioContextStartTime + (eventSecs - this.scheduler.pausedTimelinePosition);
-              this.synthesizeEvent(event, targetHardwareTime);
-            }
-          }
-        }
-      }
-    } else {
-      // Process unbound arranger Canvas clips
-      const anySoloed = this.isAnyLaneSoloed();
-      for (const clip of this.canvasClips) {
-        const laneState = this.laneStates[clip.laneIndex];
-        if (anySoloed) {
-          if (!laneState || !laneState.isSoloed) continue;
-        } else {
-          if (laneState && laneState.isMuted) continue;
-        }
-
-        const clipStartSecs = this.beatsToSeconds(clip.startBeat);
-        const clipDurationSecs = this.beatsToSeconds(clip.duration);
-        const clipEndSecs = clipStartSecs + clipDurationSecs;
-
-        if (clip.type === "sample") {
-          const clipStartsInWindow = clip.startBeat >= startBeats && clip.startBeat < endBeats;
-          const isStartInstantOfPlayback = this.scheduler.isGenuinePlaybackStart && Math.abs(startSeconds - this.scheduler.pausedTimelinePosition) < 0.075;
-          const playheadIsInsideClip = clipStartSecs < startSeconds && clipEndSecs > startSeconds;
-          const clipIntersectionInPlaybackStart = isStartInstantOfPlayback && playheadIsInsideClip;
-
-          if (clipStartsInWindow || clipIntersectionInPlaybackStart) {
-            const eventKey = `clip-sample-${clip.id}`;
-            if (scheduledIds) {
-              if (scheduledIds.has(eventKey)) continue;
-              scheduledIds.add(eventKey);
-            }
-
-            let targetHardwareTime = 0;
-            let calculatedOffset = this.beatsToSeconds(clip.cropStart || 0);
-
-            if (clipStartsInWindow) {
-              targetHardwareTime = this.scheduler.audioContextStartTime + (clipStartSecs - this.scheduler.pausedTimelinePosition);
-              calculatedOffset += 0;
-            } else {
-              // Playhead coordinates started inside sample clip range (continuous midpoint alignment)
-              targetHardwareTime = this.scheduler.audioContextStartTime;
-              calculatedOffset += this.scheduler.pausedTimelinePosition - clipStartSecs;
-            }
-
-            this.triggerCanvasSample(clip, targetHardwareTime, calculatedOffset);
-          }
-        } else if (clip.type === "pattern") {
-          const patternEvents = this.patterns[clip.referenceId];
-          if (patternEvents) {
-            const cropStart = clip.cropStart || 0;
-            for (const note of patternEvents) {
-              const visibleTime = note.time - cropStart;
-              // Respect visual crop bounds
-              if (visibleTime < 0 || visibleTime >= clip.duration) continue;
-
-              const absoluteNoteBeat = clip.startBeat + visibleTime;
-              const remainingDuration = Math.min(note.duration, clip.duration - visibleTime);
-              if (remainingDuration <= 0) continue;
-
-              const absoluteNoteSecs = this.beatsToSeconds(absoluteNoteBeat);
-              const absoluteNoteDurationSecs = this.beatsToSeconds(remainingDuration);
-              const absoluteNoteEndSecs = absoluteNoteSecs + absoluteNoteDurationSecs;
-
-              const noteStartsInWindow = absoluteNoteBeat >= startBeats && absoluteNoteBeat < endBeats;
-              const isStartInstantOfPlayback = this.scheduler.isGenuinePlaybackStart && Math.abs(startSeconds - this.scheduler.pausedTimelinePosition) < 0.075;
-              const playheadIsInsideNote = absoluteNoteSecs < startSeconds && absoluteNoteEndSecs > startSeconds;
-              const noteIntersectionInPlaybackStart = isStartInstantOfPlayback && playheadIsInsideNote;
-
-              if (noteStartsInWindow || noteIntersectionInPlaybackStart) {
-                const eventKey = `clip-pattern-${clip.id}-${note.id || (note.time + '-' + note.pitch)}`;
-                if (scheduledIds) {
-                  if (scheduledIds.has(eventKey)) continue;
-                  scheduledIds.add(eventKey);
-                }
-
-                let targetHardwareTime = 0;
-                let noteOffsetSecs = 0;
-
-                if (noteStartsInWindow) {
-                  targetHardwareTime = this.scheduler.audioContextStartTime + (absoluteNoteSecs - this.scheduler.pausedTimelinePosition);
-                  noteOffsetSecs = 0;
-                } else {
-                  targetHardwareTime = this.scheduler.audioContextStartTime;
-                  noteOffsetSecs = this.scheduler.pausedTimelinePosition - absoluteNoteSecs;
-                }
-
-                const actualDurationBeats = remainingDuration - this.secondsToBeats(noteOffsetSecs);
-                if (actualDurationBeats > 0) {
-                  if (note.sampleId) {
-                    this.triggerSample(note, targetHardwareTime, noteOffsetSecs);
-                  } else if (note.pitch !== undefined) {
-                    const channelId = note.channelId || "obsidian_default";
-                    const dawEvent: DAWEvent = {
-                      id: `song-mode-note-${note.id || Date.now()}`,
-                      time: absoluteNoteBeat,
-                      duration: actualDurationBeats,
-                      pitch: note.pitch,
-                      velocity: note.velocity !== undefined ? note.velocity : 0.8,
-                      channelId: channelId
-                    };
-                    this.synthesizeEvent(dawEvent, targetHardwareTime);
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
+    scheduleTimelineSegment({
+      mode: this.getPlaybackMode(),
+      bpm: this.getBpm(),
+      startSeconds,
+      endSeconds,
+      playbackStartSeconds: isPlaybackStart ? pausedTimelinePosition : null,
+      toContextTime: (seconds) => audioContextStartTime + (seconds - pausedTimelinePosition),
+      events: this.getEvents(),
+      canvasClips: this.canvasClips,
+      patterns: this.patterns,
+      laneStates: this.laneStates,
+      scheduledIds,
+      triggerSample: (event, time, offset) => this.triggerSample(event, time, offset),
+      triggerCanvasSample: (clip, time, offset) => this.triggerCanvasSample(clip, time, offset),
+      triggerNote: (event, time) => this.synthesizeEvent(event, time),
+    });
   }
 
   /**
@@ -587,6 +431,14 @@ export class AudioEngine {
     }
   }
 
+  public getChannelVolume(channelId: string): number {
+    return this.channelVols[channelId] ?? 80;
+  }
+
+  public getChannelPan(channelId: string): number {
+    return this.channelPans[channelId] ?? 0;
+  }
+
   public updateChannelSamplerSettings(channelId: string, settings: SamplerSettings) {
     this.samplerEngine.updateChannelSamplerSettings(channelId, settings);
   }
@@ -628,20 +480,13 @@ export class AudioEngine {
   private getOrCreateChannelNodes(channelId: string): { gain: GainNode; panner: StereoPannerNode | null } {
     let nodes = this.channelNodes.get(channelId);
     if (!nodes) {
-      const gain = this.audioContext.createGain();
-      const panner = this.audioContext.createStereoPanner ? this.audioContext.createStereoPanner() : null;
-
-      const mixerTarget = this.channelMixerTargets[channelId] ?? 1;
-      const insert = this.getOrCreateMixerInsert(mixerTarget);
-
-      if (panner) {
-        gain.connect(panner);
-        panner.connect(insert.inputNode || insert.gainNode);
-      } else {
-        gain.connect(insert.inputNode || insert.gainNode);
-      }
-
-      nodes = { gain, panner };
+      const insert = this.getOrCreateMixerInsert(this.getChannelMixerTarget(channelId));
+      nodes = createChannelNodes(
+        this.audioContext,
+        this.getChannelVolume(channelId),
+        this.getChannelPan(channelId),
+        insert.inputNode || insert.gainNode
+      );
       this.channelNodes.set(channelId, nodes);
     }
     return nodes;
@@ -659,34 +504,9 @@ export class AudioEngine {
     try {
       const groupId = await this.ensureWamGroupInitialized();
       console.log(`[WAM] Loading WAM for channel ${channelId} from URL: ${url}`);
-      const { default: WAMClass } = await import(/* @vite-ignore */ url);
-      if (!WAMClass) {
-        throw new Error(`WAM module at ${url} has no default export`);
-      }
-      if (typeof WAMClass.createInstance !== 'function') {
-        throw new Error(`WAM module at ${url} does not have a createInstance method. Exported keys: ${Object.keys(WAMClass).join(', ')}`);
-      }
-      const instance = await WAMClass.createInstance(groupId, this.audioContext);
-      console.log('[WAM] Instance keys:', Object.getOwnPropertyNames(Object.getPrototypeOf(instance)));
-      console.log('[WAM] Instance own keys:', Object.keys(instance));
-      if (!instance) {
-        throw new Error(`WAM createInstance returned null for ${url}`);
-      }
-      let audioNode = instance.audioNode;
-      if (!audioNode) {
-        console.log('[WAM] audioNode not ready, calling createAudioNode()');
-        audioNode = await instance.createAudioNode();
-      }
-      if (!audioNode) {
-        throw new Error(`WAM at ${url} has no audio node after createAudioNode()`);
-      }
-
-      const nodes = this.getOrCreateChannelNodes(channelId);
-
-      const outputNode: AudioNode = (audioNode as any)._output ?? audioNode;
-      console.log('[WAM] Connecting outputNode:', outputNode.constructor.name);
-      outputNode.connect(nodes.gain);
-      (instance as any)._canvasOutputNode = outputNode;
+      const { instance, output } = await createWamInstance(url, groupId, this.audioContext);
+      output.connect(this.getOrCreateChannelNodes(channelId).gain);
+      (instance as any)._canvasOutputNode = output;
       this.wamInstances.set(channelId, instance);
       this.wamUrls.set(channelId, url);
       console.log(`[WAM] Successfully loaded WAM for channel ${channelId}`);
@@ -716,25 +536,15 @@ export class AudioEngine {
   ): Promise<void> {
     try {
       const groupId = await this.ensureWamGroupInitialized();
-      const { default: WAMClass } = await import(/* @vite-ignore */ url);
-      if (!WAMClass || typeof WAMClass.createInstance !== "function") {
-        throw new Error(`Invalid WAM module at ${url}`);
-      }
-      const instance = await WAMClass.createInstance(groupId, this.audioContext);
-      if (!instance) throw new Error(`WAM createInstance returned null for ${url}`);
-
-      let audioNode = instance.audioNode;
-      if (!audioNode) audioNode = await instance.createAudioNode();
-      if (!audioNode) throw new Error(`WAM at ${url} has no audio node`);
+      const { instance, input, output } = await createWamInstance(url, groupId, this.audioContext);
 
       const wamWrapper = {
-        input: audioNode as AudioNode,
-        output: ((audioNode as any)._output ?? audioNode) as AudioNode,
+        input,
+        output,
         instance,
         disconnect() {
-          try { (this as any).output.disconnect(); } catch (_) {}
+          try { output.disconnect(); } catch (_) {}
         },
-        updateConnections: undefined as undefined,
       };
 
       const key = `${insertIndex}_${slotIndex}`;
@@ -771,6 +581,17 @@ export class AudioEngine {
 
   public getWAMEffectInstance(insertIndex: number, slotIndex: number): any {
     return this.wamEffectInstances.get(`${insertIndex}_${slotIndex}`) ?? null;
+  }
+
+  /** Plugin effects that are loaded and in a mixer slot, bypassed ones included. */
+  public getWAMEffects(): Array<{ insertIndex: number; slotIndex: number; name: string; url: string; instance: any }> {
+    return this.getMixerInserts().flatMap((insert) =>
+      insert.fxSlots.flatMap((name, slotIndex) => {
+        const instance = (insert as any).fxInstances?.[slotIndex]?.instance;
+        const url = insert.wamEffectUrls?.[slotIndex];
+        return instance && url ? [{ insertIndex: insert.index, slotIndex, name, url, instance }] : [];
+      })
+    );
   }
 
   public getWAMState(channelId: string): any {
@@ -1010,29 +831,13 @@ export class AudioEngine {
     const isWam = channelId ? this.wamInstances.has(channelId) : false;
     if (isWam && channelId) {
       const instance = this.wamInstances.get(channelId)!;
-      const durationSeconds = this.beatsToSeconds(event.duration);
-      const velocity = Math.round((event.velocity ?? 0.8) * 127);
-      
-      if (typeof instance.scheduleNote === 'function') {
-        // Obsidian V1 custom API
-        instance.scheduleNote(absoluteContextTime, event.pitch, velocity);
-        instance.scheduleNoteOff(absoluteContextTime + durationSeconds, event.pitch);
-      } else {
-        // Standard WAM2 — scheduleEvents lives on audioNode not instance
-        const wamAudioNode = (instance as any)._audioNode ?? instance.audioNode;
-        if (typeof wamAudioNode?.scheduleEvents === 'function') {
-          wamAudioNode.scheduleEvents({
-            type: 'wam-midi',
-            time: absoluteContextTime,
-            data: { bytes: new Uint8Array([0x90, event.pitch, velocity]) }
-          });
-          wamAudioNode.scheduleEvents({
-            type: 'wam-midi',
-            time: absoluteContextTime + durationSeconds,
-            data: { bytes: new Uint8Array([0x80, event.pitch, 0]) }
-          });
-        }
-      }
+      scheduleWamNote(
+        instance,
+        absoluteContextTime,
+        this.beatsToSeconds(event.duration),
+        event.pitch,
+        event.velocity ?? 0.8
+      );
       return;
     }
 

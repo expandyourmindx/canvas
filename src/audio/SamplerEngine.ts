@@ -66,6 +66,19 @@ export class SamplerEngine {
     this.delegate = delegate;
   }
 
+  /** A sampler with the same samples and settings that plays into another context. Used for export. */
+  public cloneForContext(
+    audioContext: AudioContext,
+    masterGainNode: GainNode,
+    delegate: SamplerEngineDelegate
+  ): SamplerEngine {
+    const clone = new SamplerEngine(audioContext, masterGainNode, this.sampleRegistry, delegate);
+    clone.samplerSettings = structuredClone(this.samplerSettings);
+    clone.channelSampleIds = { ...this.channelSampleIds };
+    clone.originalChannelSampleIds = { ...this.originalChannelSampleIds };
+    return clone;
+  }
+
   private getOrCreateWorker(): Worker {
     if (!this.stretchWorker) {
       this.stretchWorker = new StretchWorker();
@@ -632,7 +645,6 @@ export class SamplerEngine {
    * Timeline event triggers for patterns.
    */
   public triggerSample(event: DAWEvent, absoluteContextTime: number, sampleOffsetSeconds: number = 0) {
-    console.log(`[triggerSample START] eventId: ${event.id}, sampleId: ${event.sampleId}, channelId: ${event.channelId || 'none'}`);
     if (!event.sampleId) return;
 
     // Determine the playing channel by matching registered sample IDs or channel ID prefix
@@ -641,10 +653,6 @@ export class SamplerEngine {
     ) ?? Object.keys(this.channelSampleIds).find(
       (key) => this.channelSampleIds[key] === event.sampleId
     );
-
-    if (channelId) {
-      console.log("Playing buffer reference for channel:", channelId, "Active ID:", this.channelSampleIds[channelId]);
-    }
 
     const activeSampleId = channelId ? (this.channelSampleIds[channelId] || event.sampleId) : event.sampleId;
 
