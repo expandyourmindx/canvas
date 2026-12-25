@@ -10,6 +10,16 @@ import { getLibraryManager, SampleNode } from "./SampleLibraryManager";
 import { useShortcuts } from "../hooks/useShortcutRegistry";
 import { getCloudSampleCache, setCloudSampleCache } from "./CloudSampleCache";
 
+// The live session writes to AUTOSAVE_KEY. If that slot still holds an unrecovered
+// backup from an earlier session, it is moved to AUTOSAVE_PREVIOUS_KEY first.
+const AUTOSAVE_KEY = "canvas_autosave";
+const AUTOSAVE_PREVIOUS_KEY = "canvas_autosave_previous";
+
+export interface AutosaveBackup {
+  slot: "latest" | "previous";
+  project: CanvasProject;
+}
+
 // Helper to strip non-serializable nodes (AudioNodes, WAM instances, etc.) from project state serialization
 function projectReplacer(key: string, value: any): any {
   if (key === "fxInstances" || key === "sendGainNodes" || key === "fxInputNode") {
@@ -152,8 +162,8 @@ export interface AudioEngineContextType {
     setStripColors?: (colors: Record<number, string>) => void;
     resetChannels?: () => void;
   }) => void;
-  autosaveProject: CanvasProject | null;
-  restoreAutosave: () => void;
+  autosaves: AutosaveBackup[];
+  restoreAutosave: (backup: AutosaveBackup) => Promise<void>;
   dismissAutosave: () => void;
   missingSamples: string[] | null;
   dismissMissingSamples: () => void;
@@ -221,7 +231,9 @@ export function AudioEngineProvider({ children }: AudioEngineProviderProps) {
     desktopStateRef.current = sync;
   }, []);
 
-  const [autosaveProject, setAutosaveProject] = useState<CanvasProject | null>(null);
+  const [autosaves, setAutosaves] = useState<AutosaveBackup[]>([]);
+  // Raw JSON of an earlier session's backup still sitting in AUTOSAVE_KEY.
+  const unrecoveredAutosaveRef = useRef<string | null>(null);
   const [missingSamples, setMissingSamples] = useState<string[] | null>(null);
   const [projectName, setProjectName] = useState<string>("Untitled");
   const [isDirty, setIsDirty] = useState<boolean>(false);
@@ -1026,16 +1038,25 @@ export function AudioEngineProvider({ children }: AudioEngineProviderProps) {
     input.click();
   }, [restoreProjectState, setProjectName]);
 
-  const restoreAutosave = useCallback(() => {
-    if (autosaveProject) {
-      restoreProjectState(autosaveProject);
-      setAutosaveProject(null);
+  const restoreAutosave = useCallback(async (backup: AutosaveBackup) => {
+    try {
+      await restoreProjectState(backup.project);
+    } catch (err) {
+      // Keep the backup listed so the user can try again.
+      console.error("[Auto-save] Failed to recover backup", err);
+      alert("Could not recover this autosave. The backup has been kept.");
+      return;
     }
-  }, [autosaveProject, restoreProjectState]);
+    // Only now is it safe for the live session to overwrite this backup.
+    if (backup.slot === "latest") unrecoveredAutosaveRef.current = null;
+    setAutosaves((prev) => prev.filter((b) => b !== backup));
+  }, [restoreProjectState]);
 
   const dismissAutosave = useCallback(() => {
-    localStorage.removeItem("canvas_autosave");
-    setAutosaveProject(null);
+    localStorage.removeItem(AUTOSAVE_KEY);
+    localStorage.removeItem(AUTOSAVE_PREVIOUS_KEY);
+    unrecoveredAutosaveRef.current = null;
+    setAutosaves([]);
   }, []);
 
   const dismissMissingSamples = useCallback(() => {
@@ -1094,24 +1115,46 @@ export function AudioEngineProvider({ children }: AudioEngineProviderProps) {
     setIsDirty(false);
   }, [engine, setIsDirty]);
 
+  const autosaveBaselineRef = useRef<string | null>(null);
+  const autosaveActiveRef = useRef<boolean>(false);
   const lastSavedJsonRef = useRef<string>("");
 
-  // Debounced auto-save effect
+  // Periodic auto-save effect. Nothing is written until the project has been changed,
+  // so simply opening the app never replaces an earlier session's backup.
   useEffect(() => {
     const interval = setInterval(() => {
       if (!desktopStateRef.current) return;
       const state = collectProjectState();
       if (!state) return;
-      const json = JSON.stringify(state, projectReplacer);
-      if (json !== lastSavedJsonRef.current) {
-        localStorage.setItem("canvas_autosave", json);
-        lastSavedJsonRef.current = json;
+
+      if (!autosaveActiveRef.current) {
+        // sampleIds is ignored here: it changes by itself as samples load or are previewed.
+        const content = JSON.stringify({ ...state, savedAt: "", sampleIds: [] }, projectReplacer);
+        if (autosaveBaselineRef.current === null) autosaveBaselineRef.current = content;
+        if (!isDirty && content === autosaveBaselineRef.current) return;
+        autosaveActiveRef.current = true;
+      }
+
+      // savedAt is always different, so it must not count as a change.
+      const json = JSON.stringify({ ...state, savedAt: "" }, projectReplacer);
+      if (json === lastSavedJsonRef.current) return;
+      lastSavedJsonRef.current = json;
+
+      try {
+        if (unrecoveredAutosaveRef.current !== null) {
+          localStorage.setItem(AUTOSAVE_PREVIOUS_KEY, unrecoveredAutosaveRef.current);
+          unrecoveredAutosaveRef.current = null;
+        }
+        localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(state, projectReplacer));
         console.log("[Auto-save] Saved project to localStorage");
+      } catch (err) {
+        // e.g. storage quota exceeded. Existing backups are left as they were.
+        console.error("[Auto-save] Failed to save project", err);
       }
     }, 2000);
 
     return () => clearInterval(interval);
-  }, [collectProjectState]);
+  }, [collectProjectState, isDirty]);
 
   // beforeunload guard effect
   useEffect(() => {
@@ -1128,18 +1171,23 @@ export function AudioEngineProvider({ children }: AudioEngineProviderProps) {
 
   // Check for autosave on mount
   useEffect(() => {
-    try {
-      const raw = localStorage.getItem("canvas_autosave");
-      if (raw) {
-        const parsed = JSON.parse(raw) as CanvasProject;
-        if (parsed && parsed.version && parsed.channels) {
-          setAutosaveProject(parsed);
-          lastSavedJsonRef.current = raw;
-        }
+    const readBackup = (key: string, slot: AutosaveBackup["slot"]): AutosaveBackup[] => {
+      try {
+        const raw = localStorage.getItem(key);
+        if (!raw) return [];
+        const project = JSON.parse(raw) as CanvasProject;
+        if (!project?.version || !project.channels) return [];
+        if (slot === "latest") unrecoveredAutosaveRef.current = raw;
+        return [{ slot, project }];
+      } catch (e) {
+        console.error("Failed to parse auto-save state", e);
+        return [];
       }
-    } catch (e) {
-      console.error("Failed to parse auto-save state", e);
-    }
+    };
+    setAutosaves([
+      ...readBackup(AUTOSAVE_KEY, "latest"),
+      ...readBackup(AUTOSAVE_PREVIOUS_KEY, "previous"),
+    ]);
   }, []);
 
   // Keyboard shortcut registration via centralized shortcut registry
@@ -1213,7 +1261,7 @@ export function AudioEngineProvider({ children }: AudioEngineProviderProps) {
     loadProject,
     isDirty,
     registerDesktopSync,
-    autosaveProject,
+    autosaves,
     restoreAutosave,
     dismissAutosave,
     missingSamples,

@@ -67,7 +67,7 @@ export function TopToolbar({ activeWindows, winOrder, toggleWindow, onSetFocus, 
     newProject,
     saveProject,
     loadProject,
-    autosaveProject,
+    autosaves,
     restoreAutosave,
     isDirty,
     isRecording,
@@ -626,15 +626,21 @@ export function TopToolbar({ activeWindows, winOrder, toggleWindow, onSetFocus, 
                 <span style={{ fontSize: "7px", color: DARK.textDim }}>Ctrl+O</span>
               </button>
 
-              {autosaveProject && (
-                <>
+              {autosaves.map((backup) => (
+                <React.Fragment key={backup.slot}>
                   <div style={{ height: "1px", backgroundColor: DARK.bevelDark, margin: "2px 0" }} />
                   <button
-                    onMouseEnter={() => setHoveredFileItem("recover")}
+                    onMouseEnter={() => setHoveredFileItem(`recover-${backup.slot}`)}
                     onMouseLeave={() => setHoveredFileItem(null)}
                     onClick={() => {
                       setIsFileMenuOpen(false);
-                      restoreAutosave();
+                      if (isDirty) {
+                        const confirmed = window.confirm(
+                          "You have unsaved changes. Recover this autosave anyway?"
+                        );
+                        if (!confirmed) return;
+                      }
+                      restoreAutosave(backup);
                     }}
                     style={{
                       width: "100%",
@@ -648,23 +654,23 @@ export function TopToolbar({ activeWindows, winOrder, toggleWindow, onSetFocus, 
                       border: "none",
                       cursor: "pointer",
                       textAlign: "left",
-                      backgroundColor: hoveredFileItem === "recover" ? DARK.bg4 : DARK.bg3,
-                      color: hoveredFileItem === "recover" ? DARK.textHi : DARK.textMid,
+                      backgroundColor: hoveredFileItem === `recover-${backup.slot}` ? DARK.bg4 : DARK.bg3,
+                      color: hoveredFileItem === `recover-${backup.slot}` ? DARK.textHi : DARK.textMid,
                       boxSizing: "border-box",
                     }}
                   >
-                    <span style={{ color: DARK.stateGreen }}>Recover Autosave</span>
+                    <span style={{ color: DARK.stateGreen }}>{backup.slot === "latest" ? "Recover Autosave" : "Recover Older Autosave"}</span>
                     <div style={{ marginTop: `${SPACE.xs}px`, display: "flex", flexDirection: "column", gap: "1px", fontSize: "7px", color: DARK.textDim }}>
                       <span style={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                        Project: {autosaveProject.projectName || "Untitled"}
+                        Project: {backup.project.projectName || "Untitled"}
                       </span>
                       <span>
-                        Saved: {new Date(autosaveProject.savedAt).toLocaleTimeString()}
+                        Saved: {new Date(backup.project.savedAt).toLocaleString()}
                       </span>
                     </div>
                   </button>
-                </>
-              )}
+                </React.Fragment>
+              ))}
             </div>
           )}
         </div>
